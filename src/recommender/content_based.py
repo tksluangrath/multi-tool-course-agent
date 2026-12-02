@@ -1,21 +1,12 @@
-"""
-Content-Based Recommendation Engine
-
-Recommends courses based on:
-1. Semantic similarity (embeddings) - finds courses with similar content
-2. Skill overlap - finds courses that teach similar skills
-3. Difficulty progression - suggests beginner -> intermediate -> advanced paths
-"""
+"""Content-based recommendations: semantic search, skill overlap, and beginner-to-advanced paths."""
 
 import sys
 import ast
 import pandas as pd
-import numpy as np
-from typing import List, Dict, Optional
+from typing import List, Dict
 from pathlib import Path
 from collections import Counter
 
-# Add parent paths for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -314,78 +305,3 @@ class ContentBasedRecommender:
 
         counter = Counter(all_skills)
         return [{'skill': skill, 'count': count} for skill, count in counter.most_common(top_n)]
-
-
-def test_recommender():
-    """Test the content-based recommender."""
-    print("="*60)
-    print("TESTING CONTENT-BASED RECOMMENDER")
-    print("="*60)
-
-    rec = ContentBasedRecommender()
-
-    # Ensure embeddings are loaded
-    if rec.em.collection.count() == 0:
-        print("\nLoading embeddings...")
-        if not rec.courses_df.empty:
-            rec.em.add_courses(rec.courses_df)
-        else:
-            print("No course data available")
-            return
-
-    # Test 1: Similar courses
-    print("\n" + "-"*60)
-    print("TEST 1: Courses similar to 'Machine Learning'")
-    print("-"*60)
-    results = rec.recommend_similar("Machine Learning", n=5)
-    if not results.empty:
-        for _, r in results.iterrows():
-            print(f"  {r['course_name']} ({r['difficulty_level']}) - score: {r['similarity_score']:.3f}")
-
-    # Test 2: Interest-based
-    print("\n" + "-"*60)
-    print("TEST 2: Courses for 'I want to learn web development with React'")
-    print("-"*60)
-    results = rec.recommend_by_interests("I want to learn web development with React", n=5)
-    if not results.empty:
-        for _, r in results.iterrows():
-            print(f"  {r['course_name']} ({r['difficulty_level']}) - score: {r['similarity_score']:.3f}")
-
-    # Test 3: Skill-based
-    print("\n" + "-"*60)
-    print("TEST 3: Courses for skills: Python, SQL, Data Analysis")
-    print("-"*60)
-    results = rec.recommend_by_skills(['Python', 'SQL', 'Data Analysis'], n=5)
-    if not results.empty:
-        for _, r in results.iterrows():
-            matched = r.get('matched_skills', [])
-            print(f"  {r['course_name']} - matched: {matched}")
-
-    # Test 4: Learning path
-    print("\n" + "-"*60)
-    print("TEST 4: Learning path for 'data science'")
-    print("-"*60)
-    path = rec.recommend_learning_path("data science", n_per_level=2)
-    for level, courses in path.items():
-        print(f"\n  {level}:")
-        if not courses.empty:
-            for _, r in courses.iterrows():
-                print(f"    - {r['course_name']}")
-        else:
-            print("    (no courses found)")
-
-    # Test 5: Popular skills
-    print("\n" + "-"*60)
-    print("TEST 5: Top 10 most popular skills")
-    print("-"*60)
-    skills = rec.get_popular_skills(top_n=10)
-    for s in skills:
-        print(f"  {s['skill']}: {s['count']} courses")
-
-    print("\n" + "="*60)
-    print("Content-based recommender test completed!")
-    print("="*60)
-
-
-if __name__ == "__main__":
-    test_recommender()

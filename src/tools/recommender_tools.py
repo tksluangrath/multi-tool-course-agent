@@ -1,78 +1,75 @@
-"""
-LangChain Tools for Course Recommendation Agent
+"""LangChain tools the agent calls. Each returns formatted text for the LLM."""
 
-Wraps recommender methods as LangChain tools that the AI agent can call.
-Each tool accepts string inputs, calls the appropriate recommender, and
-returns formatted text for the LLM.
-"""
-
+import math
 import sys
+from functools import cache
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated
 from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState, InjectedStore
 from langgraph.store.base import BaseStore
 
-# Add parent paths for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 sys.path.insert(0, str(Path(__file__).parent.parent / "recommender"))
 sys.path.insert(0, str(Path(__file__).parent.parent / "agents"))
 
 from database import DatabaseManager
 from content_based import ContentBasedRecommender
-from hybrid import HybridRecommender
 from path_graph import LearningPathGraph
 from state import CourseAdvisorState
 
 
-# Shared instances (initialized lazily) — stateless, read-only, shared across users
-_db = None
-_content_rec = None
-_hybrid_rec = None
-_path_graph = None
-
-
+# Shared, read-only instances, created on first use.
+@cache
 def _get_db():
-    global _db
-    if _db is None:
-        _db = DatabaseManager()
-    return _db
+    return DatabaseManager()
 
 
+@cache
 def _get_content_rec():
-    global _content_rec
-    if _content_rec is None:
-        _content_rec = ContentBasedRecommender(_get_db())
-    return _content_rec
+    return ContentBasedRecommender(_get_db())
 
 
-def _get_hybrid_rec():
-    global _hybrid_rec
-    if _hybrid_rec is None:
-        _hybrid_rec = HybridRecommender()
-    return _hybrid_rec
-
-
+@cache
 def _get_path_graph():
-    global _path_graph
-    if _path_graph is None:
-        _path_graph = LearningPathGraph(db=_get_db())
-    return _path_graph
+    return LearningPathGraph(db=_get_db())
 
 
-# Long-term memory: sub-namespace under (user_id, ...) where a user's previously
-# recommended course names are persisted across conversation threads via the graph's Store.
+def _search(query, n=5, max_per_category=3):
+    """Semantic search, capped at max_per_category courses per category for variety."""
+    df = _get_content_rec().recommend_by_interests(query, n=n * 2)
+    if df.empty or 'similarity_score' not in df.columns or 'category' not in df.columns:
+        return df.head(n)
+    df = df.sort_values('similarity_score', ascending=False)
+    keep = df.groupby('category', dropna=False).cumcount() < max_per_category
+    return df[keep].head(n)
+
+
+def _learning_path(goal, current_skills=None, n_per_level=3):
+    """Beginner/Intermediate/Advanced courses for a goal: pick from 2x candidates, keep the top n."""
+    path = _get_content_rec().recommend_learning_path(goal, current_skills, n_per_level=n_per_level * 2)
+    return {level: df.head(n_per_level) for level, df in path.items()}
+
+
+def _split_goal_hours(text, state):
+    """Parse 'goal | hours_per_week'. Hours default to the user's profile, then 10."""
+    hours = (state or {}).get('hours_per_week', 10.0) or 10.0
+    goal = text.strip()
+    if "|" in text:
+        goal, raw = (p.strip() for p in text.split("|", 1))
+        try:
+            hours = float(raw)
+        except ValueError:
+            pass
+    return goal, hours
+
+
+# Store namespace (user_id, RECOMMENDED_NS) holds courses already recommended to a user.
 RECOMMENDED_NS = "recommended_courses"
 
 
 def remember_courses(store, state, names):
-    """Persist recommended course names to the user's long-term Store namespace.
-
-    Shared write path for every recommending tool (so the logic lives in one
-    place, not copy-pasted 5x). No-ops safely if the store/user_id/names are
-    missing. Keyed by course name, so re-recommending the same course just
-    overwrites (natural dedup).
-    """
+    """Save recommended course names for this user. Keyed by name, so repeats dedupe."""
     user_id = (state or {}).get("user_id", "") if state else ""
     if store is None or not user_id or not names:
         return
@@ -109,7 +106,7 @@ def _format_courses(df, max_courses=5):
         category = row.get('category', '')
         rating = row.get('rating', row.get('course_rating', ''))
         university = row.get('university', '')
-        score = row.get('similarity_score', row.get('hybrid_score', row.get('skill_similarity', '')))
+        score = row.get('similarity_score', '')
         hours = row.get('estimated_hours')
 
         line = f"{i}. {name}"
@@ -122,7 +119,7 @@ def _format_courses(df, max_courses=5):
             details.append(f"Rating: {rating}")
         if university:
             details.append(f"By: {university}")
-        if hours and isinstance(hours, (int, float)) and not __import__('math').isnan(hours):
+        if hours and isinstance(hours, (int, float)) and not math.isnan(hours):
             details.append(f"~{int(hours)} hrs")
         if score and isinstance(score, (int, float)):
             details.append(f"Match: {score:.2f}")
@@ -146,8 +143,7 @@ def search_courses(
     Args:
         query: What the user wants to learn, e.g. 'machine learning', 'web development with React'
     """
-    rec = _get_hybrid_rec()
-    results = rec.recommend(query, n=5)
+    results = _search(query)
     remember_courses(store, state, _names_from_df(results))
     return _format_courses(results)
 
@@ -221,21 +217,11 @@ def create_learning_path(
         goal: The learning goal, e.g. 'become a data scientist' or 'machine learning | 10'
         current_skills: Optional comma-separated skills the user already has
     """
-    # Parse optional hours_per_week from goal using pipe separator;
-    # fall back to the per-request graph state if not specified
-    hours_per_week = (state or {}).get('hours_per_week', 10.0) or 10.0
-    if "|" in goal:
-        parts = goal.split("|", 1)
-        goal = parts[0].strip()
-        try:
-            hours_per_week = float(parts[1].strip())
-        except ValueError:
-            pass
+    goal, hours_per_week = _split_goal_hours(goal, state)
 
     skills = [s.strip() for s in current_skills.split(",") if s.strip()] if current_skills else None
 
-    rec = _get_hybrid_rec()
-    path = rec.recommend_learning_path(goal, current_skills=skills, n_per_level=3)
+    path = _learning_path(goal, skills)
 
     path_names = []
     for _level in ['Beginner', 'Intermediate', 'Advanced']:
@@ -254,10 +240,8 @@ def create_learning_path(
                 line = f"  {i}. {name}"
                 if university:
                     line += f" (by {university})"
-                if hours and isinstance(hours, (int, float)):
-                    import math
-                    if not math.isnan(hours):
-                        line += f" — ~{int(hours)} hrs"
+                if hours and isinstance(hours, (int, float)) and not math.isnan(hours):
+                    line += f" — ~{int(hours)} hrs"
                 lines.append(line)
         else:
             lines.append("  No courses found for this level.")
@@ -303,7 +287,7 @@ def analyze_skill_gap(
     gap = rec.get_skill_gap(goal_list, current_list)
 
     lines = [
-        f"Skill Gap Analysis",
+        "Skill Gap Analysis",
         f"  Completion: {gap['completion_pct']:.0f}%",
         f"  Skills you have: {', '.join(gap['covered_skills']) or 'None'}",
     ]
@@ -324,7 +308,7 @@ def analyze_skill_gap(
     recs = gap.get('recommended_courses')
     if recs is not None and not recs.empty:
         remember_courses(store, state, _names_from_df(recs))
-        lines.append(f"\nRecommended courses to fill the gap:")
+        lines.append("\nRecommended courses to fill the gap:")
         lines.append(_format_courses(recs, max_courses=5))
 
     return "\n".join(lines)
@@ -403,19 +387,9 @@ def estimate_learning_timeline(
         goal_and_hours: Format 'goal | hours_per_week', e.g. 'machine learning | 8'
                         If no hours provided, defaults to 10 hrs/week.
     """
-    hours_per_week = (state or {}).get('hours_per_week', 10.0) or 10.0
-    goal = goal_and_hours.strip()
+    goal, hours_per_week = _split_goal_hours(goal_and_hours, state)
 
-    if "|" in goal_and_hours:
-        parts = goal_and_hours.split("|", 1)
-        goal = parts[0].strip()
-        try:
-            hours_per_week = float(parts[1].strip())
-        except ValueError:
-            pass
-
-    rec = _get_hybrid_rec()
-    path = rec.recommend_learning_path(goal, n_per_level=3)
+    path = _learning_path(goal)
 
     graph = _get_path_graph()
     timeline = graph.estimate_timeline(path, hours_per_week=hours_per_week)

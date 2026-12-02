@@ -8,7 +8,6 @@ Prerequisites:
     pip install kagglehub[pandas-datasets]
 """
 
-import os
 from pathlib import Path
 
 import kagglehub
