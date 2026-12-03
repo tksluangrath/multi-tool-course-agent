@@ -1,8 +1,6 @@
-"""
-Database Manager for Course Recommendation System
+"""SQLite storage for courses, skills, prerequisites, and user profiles.
 
-Handles SQLite database operations for storing course data,
-user interactions, and recommendations.
+Run this file to rebuild the database from data/processed/cleaned_courses.csv.
 """
 
 import ast
@@ -25,7 +23,7 @@ from sqlalchemy import (
     Table,
 )
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker, relationship
+from sqlalchemy.orm import sessionmaker, relationship, selectinload
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -130,6 +128,16 @@ class UserInteraction(Base):
         return f"<UserInteraction(user={self.user_id}, course={self.course_id}, type='{self.interaction_type}')>"
 
 
+def _profile_dict(profile: UserProfile) -> dict:
+    return {
+        'user_id': profile.user_id,
+        'known_skills': json.loads(profile.known_skills or '[]'),
+        'goals': profile.goals or '',
+        'hours_per_week': profile.hours_per_week or 10.0,
+        'preferred_difficulty': profile.preferred_difficulty,
+    }
+
+
 class DatabaseManager:
     """Manages database connections and operations."""
 
@@ -162,42 +170,7 @@ class DatabaseManager:
         # Create tables if they don't exist
         Base.metadata.create_all(self.engine)
 
-        print(f"Database initialized at: {db_path}")
-
-    def add_course(self, course_data: Dict) -> Course:
-        """Add a single course to the database.
-
-        Args:
-            course_data: Dictionary with course information
-
-        Returns:
-            Created Course object
-        """
-        session = self.Session()
-        try:
-            # Check if course already exists (by name and university)
-            existing = session.query(Course).filter_by(
-                course_name=course_data['course_name'],
-                university=course_data.get('university')
-            ).first()
-
-            if existing:
-                print(f"Course already exists: {course_data['course_name']}")
-                return existing
-
-            # Create new course
-            course = Course(**course_data)
-            session.add(course)
-            session.commit()
-            session.refresh(course)
-
-            return course
-
-        except Exception as e:
-            session.rollback()
-            raise e
-        finally:
-            session.close()
+        print(f"Database initialized at: {self.db_path}")
 
     def add_courses_batch(self, courses_data: List[Dict]) -> int:
         """Add multiple courses in a batch.
@@ -256,7 +229,8 @@ class DatabaseManager:
         """
         session = self.Session()
         try:
-            q = session.query(Course)
+            # Load skills now; callers read them after the session closes.
+            q = session.query(Course).options(selectinload(Course.skills))
 
             if query:
                 q = q.filter(
@@ -291,46 +265,6 @@ class DatabaseManager:
         session = self.Session()
         try:
             return session.query(Course).filter(Course.id == course_id).first()
-        finally:
-            session.close()
-
-    def get_all_courses(self) -> List[Course]:
-        """Get all courses from database.
-
-        Returns:
-            List of all Course objects
-        """
-        session = self.Session()
-        try:
-            return session.query(Course).all()
-        finally:
-            session.close()
-
-    def add_skill(self, skill_name: str) -> Skill:
-        """Add a skill to the database.
-
-        Args:
-            skill_name: Name of the skill
-
-        Returns:
-            Skill object
-        """
-        session = self.Session()
-        try:
-            # Check if exists
-            existing = session.query(Skill).filter_by(name=skill_name).first()
-            if existing:
-                return existing
-
-            skill = Skill(name=skill_name)
-            session.add(skill)
-            session.commit()
-            session.refresh(skill)
-            return skill
-
-        except Exception as e:
-            session.rollback()
-            raise e
         finally:
             session.close()
 
@@ -369,14 +303,6 @@ class DatabaseManager:
     # User profile methods
     # ------------------------------------------------------------------
 
-    def get_profile(self, user_id: str) -> Optional[UserProfile]:
-        """Get a user profile by user_id, or None if not found."""
-        session = self.Session()
-        try:
-            return session.query(UserProfile).filter(UserProfile.user_id == user_id).first()
-        finally:
-            session.close()
-
     def get_or_create_profile(self, user_id: str) -> dict:
         """Load an existing profile or create a blank one. Returns dict with deserialized fields."""
         session = self.Session()
@@ -386,13 +312,7 @@ class DatabaseManager:
                 profile = UserProfile(user_id=user_id)
                 session.add(profile)
                 session.commit()
-            return {
-                'user_id': profile.user_id,
-                'known_skills': json.loads(profile.known_skills or '[]'),
-                'goals': profile.goals or '',
-                'hours_per_week': profile.hours_per_week or 10.0,
-                'preferred_difficulty': profile.preferred_difficulty,
-            }
+            return _profile_dict(profile)
         finally:
             session.close()
 
@@ -415,13 +335,7 @@ class DatabaseManager:
                     setattr(profile, key, value)
 
             session.commit()
-            return {
-                'user_id': profile.user_id,
-                'known_skills': json.loads(profile.known_skills or '[]'),
-                'goals': profile.goals or '',
-                'hours_per_week': profile.hours_per_week or 10.0,
-                'preferred_difficulty': profile.preferred_difficulty,
-            }
+            return _profile_dict(profile)
         except Exception as e:
             session.rollback()
             raise e
@@ -444,23 +358,6 @@ class DatabaseManager:
                     Course.course_name.contains(course_name)
                 ).first()
             return course
-        finally:
-            session.close()
-
-    def add_prerequisite(self, course_id: int, prereq_id: int):
-        """Add a prerequisite relationship between two courses."""
-        session = self.Session()
-        try:
-            course = session.query(Course).filter(Course.id == course_id).first()
-            prereq = session.query(Course).filter(Course.id == prereq_id).first()
-            if not course or not prereq:
-                return
-            if prereq not in course.prerequisites:
-                course.prerequisites.append(prereq)
-                session.commit()
-        except Exception as e:
-            session.rollback()
-            raise e
         finally:
             session.close()
 
@@ -577,8 +474,8 @@ class DatabaseManager:
 def load_courses_to_database(csv_path: str = "data/processed/cleaned_courses.csv"):
     """Load courses from cleaned CSV into the SQLite database.
 
-    Wipes the existing database, reloads all courses, and re-links skills.
-    Run this after data_cleaner.py whenever the source data changes.
+    Wipes the existing database (including user profiles), reloads all courses,
+    re-links skills, and seeds prerequisites.
     """
     if not Path(csv_path).exists():
         print(f"[ERROR] File not found: {csv_path}")
@@ -588,7 +485,7 @@ def load_courses_to_database(csv_path: str = "data/processed/cleaned_courses.csv
     df = pd.read_csv(csv_path)
     print(f"Loaded {len(df)} courses from {csv_path}")
 
-    db_path = Path("data/courses.db")
+    db_path = Path(os.environ.get("DB_PATH", "data/courses.db"))
     if db_path.exists():
         db_path.unlink()
         print("Removed old database")
@@ -630,67 +527,9 @@ def load_courses_to_database(csv_path: str = "data/processed/cleaned_courses.csv
                     pass
         print(f"Linked {skill_count} skills")
 
-    stats = db.get_stats()
-    print("Database stats:", stats)
+    print(f"Added {db.populate_prerequisites_heuristic()} prerequisite links")
+    print("Database stats:", db.get_stats())
 
-
-def test_database():
-    """Test database functionality."""
-    print("="*60)
-    print("TESTING DATABASE")
-    print("="*60)
-
-    # Initialize database
-    db = DatabaseManager()
-
-    # Test: Add a sample course
-    print("\n1. Adding a test course...")
-    sample_course = {
-        'course_name': 'Introduction to Machine Learning',
-        'university': 'Stanford University',
-        'difficulty_level': 'Intermediate',
-        'course_rating': 4.8,
-        'course_url': 'https://example.com/ml-course',
-        'course_description': 'Learn the fundamentals of machine learning, including supervised and unsupervised learning.',
-        'category': 'Machine Learning',
-        'estimated_hours': 40.0
-    }
-
-    course = db.add_course(sample_course)
-    print(f"Added course: {course}")
-
-    # Test: Add skills
-    print("\n2. Adding skills to course...")
-    db.link_course_skill(course.id, 'Python')
-    db.link_course_skill(course.id, 'Machine Learning')
-    db.link_course_skill(course.id, 'Statistics')
-    print("Skills linked successfully")
-
-    # Test: Search
-    print("\n3. Searching for courses...")
-    results = db.search_courses(query='machine learning', limit=5)
-    print(f"Found {len(results)} courses")
-    for c in results:
-        print(f"  - {c.course_name} ({c.difficulty_level})")
-
-    # Test: Get stats
-    print("\n4. Database statistics:")
-    stats = db.get_stats()
-    for key, value in stats.items():
-        print(f"  {key}: {value}")
-
-    print("\n" + "="*60)
-    print("Database test completed!")
-    print("="*60)
-
-
-if __name__ == "__main__":
-    test_database()
-
-
-# ---------------------------------------------------------------------------
-# Profile Manager
-# ---------------------------------------------------------------------------
 
 class ProfileManager:
     """Manages user profiles backed by SQLite via DatabaseManager."""
@@ -775,3 +614,7 @@ class ProfileManager:
         diff = profile.get('preferred_difficulty')
         lines.append(f"  Pref. level  : {diff or '(any)'}")
         return '\n'.join(lines)
+
+
+if __name__ == "__main__":
+    load_courses_to_database()

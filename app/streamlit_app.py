@@ -1,13 +1,4 @@
-"""
-Course Advisor — Streamlit Web Interface (Phase 6)
-
-Chat-first UI wrapping the CourseAdvisorAgent backend.
-Sidebar: profile management, quick actions, course catalog explorer.
-Main panel: chat history, inline Plotly charts, chat input.
-
-Run:
-    streamlit run app/streamlit_app.py
-"""
+"""Streamlit web UI for the course advisor. Run: streamlit run app/streamlit_app.py"""
 
 import sys
 import os

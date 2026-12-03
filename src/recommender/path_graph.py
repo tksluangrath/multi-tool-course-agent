@@ -7,8 +7,8 @@ learning timelines, and retrieve prerequisite chains from the DB.
 
 import sys
 import os
-from typing import Dict, List, Optional
-from collections import defaultdict, deque
+from typing import Dict, List
+from collections import deque
 
 import networkx as nx
 import pandas as pd

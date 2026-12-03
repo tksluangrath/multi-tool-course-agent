@@ -1,18 +1,14 @@
-"""
-Embeddings Manager for Course Recommendation System
+"""Semantic course search with sentence-transformers and ChromaDB.
 
-Handles semantic search using sentence-transformers and ChromaDB.
-Creates and manages vector embeddings for course descriptions.
+Run this file to rebuild the vector index from data/processed/cleaned_courses.csv.
 """
 
-import os
 import pandas as pd
 import numpy as np
-from typing import List, Dict, Optional, Tuple
+from typing import List, Optional
 from pathlib import Path
 from sentence_transformers import SentenceTransformer
 import chromadb
-from chromadb.config import Settings
 
 
 class EmbeddingManager:
@@ -50,36 +46,6 @@ class EmbeddingManager:
         )
 
         print(f"ChromaDB initialized. Current collection size: {self.collection.count()}")
-
-    def create_embedding(self, text: str) -> np.ndarray:
-        """Create embedding for a single text.
-
-        Args:
-            text: Input text
-
-        Returns:
-            Embedding vector
-        """
-        embedding = self.model.encode(text, convert_to_numpy=True)
-        return embedding
-
-    def create_embeddings_batch(self, texts: List[str], batch_size: int = 32) -> np.ndarray:
-        """Create embeddings for multiple texts.
-
-        Args:
-            texts: List of input texts
-            batch_size: Batch size for encoding
-
-        Returns:
-            Array of embeddings
-        """
-        embeddings = self.model.encode(
-            texts,
-            batch_size=batch_size,
-            show_progress_bar=True,
-            convert_to_numpy=True
-        )
-        return embeddings
 
     def add_courses(self, courses_df: pd.DataFrame, text_column: str = "course_description"):
         """Add courses to the vector database.
@@ -119,7 +85,7 @@ class EmbeddingManager:
 
         # Create embeddings
         print("Creating embeddings...")
-        embeddings = self.create_embeddings_batch(texts)
+        embeddings = self.model.encode(texts, batch_size=32, show_progress_bar=True, convert_to_numpy=True)
 
         # Add to ChromaDB
         print("Storing in ChromaDB...")
@@ -139,7 +105,6 @@ class EmbeddingManager:
         n_results: int = 10,
         difficulty: Optional[str] = None,
         category: Optional[str] = None,
-        min_rating: Optional[float] = None
     ) -> pd.DataFrame:
         """Search for courses using semantic search.
 
@@ -148,13 +113,12 @@ class EmbeddingManager:
             n_results: Number of results to return
             difficulty: Filter by difficulty level
             category: Filter by category
-            min_rating: Minimum rating filter
 
         Returns:
             DataFrame with search results
         """
         # Create query embedding
-        query_embedding = self.create_embedding(query)
+        query_embedding = self.model.encode(query, convert_to_numpy=True)
 
         # Build where filter
         where_filter = {}
@@ -166,7 +130,7 @@ class EmbeddingManager:
         # Search in ChromaDB
         results = self.collection.query(
             query_embeddings=[query_embedding.tolist()],
-            n_results=n_results * 2,  # Get more results to filter
+            n_results=n_results,
             where=where_filter if where_filter else None
         )
 
@@ -178,10 +142,6 @@ class EmbeddingManager:
         for i in range(len(results['ids'][0])):
             metadata = results['metadatas'][0][i]
 
-            # Apply rating filter
-            if min_rating and metadata.get('rating', 0) < min_rating:
-                continue
-
             results_data.append({
                 'course_name': metadata.get('course_name'),
                 'difficulty_level': metadata.get('difficulty'),
@@ -192,29 +152,7 @@ class EmbeddingManager:
                 'description': results['documents'][0][i]
             })
 
-        df = pd.DataFrame(results_data)
-
-        # Limit to n_results
-        if len(df) > n_results:
-            df = df.head(n_results)
-
-        return df
-
-    def find_similar_courses(
-        self,
-        course_name: str,
-        n_results: int = 5
-    ) -> pd.DataFrame:
-        """Find courses similar to a given course.
-
-        Args:
-            course_name: Name of the course
-            n_results: Number of similar courses to return
-
-        Returns:
-            DataFrame with similar courses
-        """
-        return self.search_courses(course_name, n_results=n_results)
+        return pd.DataFrame(results_data)
 
     def clear_database(self):
         """Clear all embeddings from the database."""
@@ -225,99 +163,8 @@ class EmbeddingManager:
         )
         print("Database cleared")
 
-    def get_stats(self) -> Dict:
-        """Get statistics about the embedding database.
-
-        Returns:
-            Dictionary with statistics
-        """
-        count = self.collection.count()
-
-        stats = {
-            'total_courses': count,
-            'model': self.model_name,
-            'embedding_dimension': self.model.get_sentence_embedding_dimension(),
-            'chroma_path': str(self.chroma_path)
-        }
-
-        return stats
-
-
-def test_embeddings():
-    """Test embeddings functionality."""
-    print("="*60)
-    print("TESTING EMBEDDINGS & SEMANTIC SEARCH")
-    print("="*60)
-
-    # Create sample courses
-    sample_courses = pd.DataFrame({
-        'course_name': [
-            'Introduction to Machine Learning',
-            'Deep Learning Specialization',
-            'Python for Data Science',
-            'Web Development with React',
-            'Statistical Analysis with R',
-            'Natural Language Processing',
-            'Computer Vision Fundamentals'
-        ],
-        'course_description': [
-            'Learn supervised and unsupervised machine learning algorithms including linear regression, logistic regression, and clustering.',
-            'Master deep learning with neural networks, CNNs, RNNs, and transformers using TensorFlow and PyTorch.',
-            'Complete Python programming course covering pandas, numpy, matplotlib, and data analysis techniques.',
-            'Build modern web applications using React, JavaScript, HTML, and CSS. Includes hooks and state management.',
-            'Learn statistical methods, hypothesis testing, and data analysis using the R programming language.',
-            'Learn to process and analyze text data using transformers, word embeddings, and language models.',
-            'Introduction to computer vision including image processing, object detection, and image classification.'
-        ],
-        'difficulty_level': ['Beginner', 'Advanced', 'Beginner', 'Intermediate', 'Intermediate', 'Advanced', 'Intermediate'],
-        'category': ['Machine Learning', 'Machine Learning', 'Programming', 'Web Development', 'Data Science', 'Machine Learning', 'Machine Learning'],
-        'course_rating': [4.5, 4.8, 4.3, 4.6, 4.4, 4.7, 4.5],
-        'university': ['Stanford', 'DeepLearning.AI', 'Coursera', 'Meta', 'Duke', 'Stanford', 'MIT']
-    })
-
-    # Initialize manager
-    em = EmbeddingManager()
-
-    # Clear existing data
-    em.clear_database()
-
-    # Add courses
-    em.add_courses(sample_courses)
-
-    # Test searches
-    print("\n" + "="*60)
-    print("TEST 1: Search for 'machine learning for beginners'")
-    print("="*60)
-    results = em.search_courses("machine learning for beginners", n_results=3)
-    print(results[['course_name', 'difficulty_level', 'similarity_score']])
-
-    print("\n" + "="*60)
-    print("TEST 2: Search for 'python programming' with difficulty filter")
-    print("="*60)
-    results = em.search_courses(
-        "python programming",
-        n_results=3,
-        difficulty="Beginner"
-    )
-    print(results[['course_name', 'difficulty_level', 'similarity_score']])
-
-    print("\n" + "="*60)
-    print("TEST 3: Find courses similar to 'Deep Learning Specialization'")
-    print("="*60)
-    results = em.find_similar_courses("deep neural networks and transformers", n_results=3)
-    print(results[['course_name', 'category', 'similarity_score']])
-
-    print("\n" + "="*60)
-    print("TEST 4: Database statistics")
-    print("="*60)
-    stats = em.get_stats()
-    for key, value in stats.items():
-        print(f"{key}: {value}")
-
-    print("\n" + "="*60)
-    print("Embeddings test completed!")
-    print("="*60)
-
 
 if __name__ == "__main__":
-    test_embeddings()
+    em = EmbeddingManager()
+    em.clear_database()
+    em.add_courses(pd.read_csv("data/processed/cleaned_courses.csv"))

@@ -123,7 +123,7 @@ class RecommenderEvaluator:
 
     def __init__(self):
         self.db = DatabaseManager()
-        self.collab_rec = CollaborativeRecommender(self.db)
+        self.collab_rec = CollaborativeRecommender()
 
         csv_path = Path("data/processed/cleaned_courses.csv")
         if csv_path.exists():

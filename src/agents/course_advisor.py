@@ -1,10 +1,4 @@
-"""
-Course Advisor Agent
-
-A conversational AI agent that acts as a learning advisor, helping users
-find courses, build learning paths, and analyze skill gaps. Uses LangChain
-agent with Ollama or Claude as the LLM backend.
-"""
+"""Course advisor agent: a LangGraph StateGraph with router, clarify, confirm, and tool-calling nodes."""
 
 import sqlite3
 import sys
@@ -19,7 +13,6 @@ from langgraph.prebuilt import ToolNode
 from langgraph.types import interrupt, Command
 from pydantic import BaseModel, Field
 
-# Add parent paths for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
 
@@ -58,8 +51,7 @@ Guidelines:
 - If you don't have enough information, ask the user to be more specific.
 """
 
-# Once a thread's persisted history exceeds this many tokens, older messages are
-# condensed into a single summary SystemMessage instead of growing unbounded.
+# Older messages past this token budget get summarized into one SystemMessage.
 MAX_HISTORY_TOKENS = 3000
 
 ROUTER_PROMPT = """You are the intent router for a course-advisor assistant. Read the user's \
@@ -102,44 +94,26 @@ class CourseAdvisorAgent:
     """Conversational course recommendation agent."""
 
     def __init__(self, user_id: str = None, provider: str = None, temperature: float = None):
-        """Initialize the agent.
-
-        Args:
-            user_id: Username for profile persistence (defaults to "default")
-            provider: LLM provider ("ollama", "claude", or "gemini")
-            temperature: LLM temperature
-        """
         print("Initializing Course Advisor Agent...")
 
-        # User profile
         self.user_id = user_id or "default"
         self._profile_mgr = ProfileManager()
         self._profile = self._profile_mgr.load(self.user_id)
 
-        # Get ChatModel (required for tool calling)
         self.llm = LLMConfig.get_chat_llm(provider=provider, temperature=temperature)
 
-        # Load tools
         self.tools = get_all_tools()
         print(f"Loaded {len(self.tools)} tools: {[t.name for t in self.tools]}")
         self._llm_with_tools = self.llm.bind_tools(self.tools)
         self._router_llm = self.llm.with_structured_output(RouterIntent)
 
-        # Checkpointer: persists conversation history to the same SQLite file
-        # DatabaseManager/ProfileManager already use (reuse its resolved path,
-        # don't duplicate the DB_PATH literal). SqliteSaver needs a raw
-        # sqlite3.Connection, separate from ProfileManager's SQLAlchemy engine —
-        # a second connection to the same file is expected/fine here.
+        # Conversation history lives in the same SQLite file as profiles.
         db_path = self._profile_mgr._db.db_path
         conn = sqlite3.connect(db_path, check_same_thread=False)
         self._checkpointer = SqliteSaver(conn)
 
-        # Long-term memory Store (distinct from the per-thread checkpointer):
-        # persists facts keyed purely by user_id — e.g. which courses we've already
-        # recommended — so they survive across conversation threads/sessions. Its
-        # own connection to the same SQLite file, mirroring the checkpointer setup.
-        # isolation_level=None (autocommit) is required: SqliteStore issues its own
-        # explicit BEGIN, which errors under sqlite3's default implicit-transaction mode.
+        # Long-term store of past recommendations, keyed by user_id.
+        # SqliteStore issues its own BEGIN, so it needs autocommit (isolation_level=None).
         store_conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self._store = SqliteStore(store_conn)
         self._store.setup()
@@ -149,25 +123,8 @@ class CourseAdvisorAgent:
 
         print("Agent ready!\n")
 
-    # ------------------------------------------------------------------
-    # Graph construction
-    # ------------------------------------------------------------------
     def _build_graph(self):
-        """Compile the explicit StateGraph.
-
-        Control flow:
-            START -> router
-            router -(route)-> clarify | confirm | agent
-            clarify -> agent      (after interrupt() resumes with the answer)
-            confirm -> END        (mutation done or cancelled)
-            agent   -(tools?)-> tools | END
-            tools   -> agent      (tool-calling loop)
-
-        The router is one LLM structured-output call that buckets the turn into
-        the normal tool-calling agent vs. a clarify interrupt vs. a
-        profile-mutation confirm interrupt — it does NOT hand-route to each of
-        the 9 tools, that stays the agent/ToolNode loop's job.
-        """
+        """START -> router -> clarify | confirm | agent; agent <-> tools until no tool calls."""
         g = StateGraph(CourseAdvisorState)
         g.add_node("router", self._router_node)
         g.add_node("clarify", self._clarify_node)
@@ -204,15 +161,8 @@ class CourseAdvisorAgent:
                 return m.content or ""
         return ""
 
-    # ------------------------------------------------------------------
-    # Graph nodes
-    # ------------------------------------------------------------------
     def _router_node(self, state: CourseAdvisorState) -> dict:
-        """Classify the turn and stash the decision in routing state fields.
-
-        Degrades safely: any router failure falls through to the normal agent
-        path rather than breaking the turn.
-        """
+        """Classify the turn. Any router failure falls back to the agent path."""
         text = self._last_human(state["messages"])
         try:
             intent = self._router_llm.invoke(
@@ -234,20 +184,13 @@ class CourseAdvisorAgent:
         }
 
     def _clarify_node(self, state: CourseAdvisorState) -> dict:
-        """Pause execution with a clarifying question, resume with the user's answer.
-
-        interrupt() suspends the whole graph run; the caller sees the question,
-        and the NEXT chat() call resumes here (via Command(resume=...)) with the
-        answer, which we append as a HumanMessage before flowing on to the agent.
-        """
+        """Pause with a question; the next message resumes here as the answer."""
         question = state.get("clarify_question") or "Could you tell me more about what you're looking for?"
         answer = interrupt({"type": "clarify", "question": question})
         return {"messages": [HumanMessage(content=answer)]}
 
     def _confirm_node(self, state: CourseAdvisorState) -> dict:
-        """Apply a profile mutation, but interrupt for confirmation first if it
-        would overwrite an already-set field.
-        """
+        """Apply a profile change, asking first if it would overwrite a set field."""
         field = state.get("mutation_field", "")
         value = (state.get("mutation_value") or "").strip()
         if not field or not value:
@@ -282,13 +225,7 @@ class CourseAdvisorAgent:
         return {"messages": [AIMessage(content=f"Done — your skills are now: {', '.join(updated)}.")]}
 
     def _agent_node(self, state: CourseAdvisorState) -> dict:
-        """Normal tool-calling LLM step. Loops with the ToolNode until no tool calls remain.
-
-        Surfaces the user's previously recommended courses (from the long-term
-        Store, keyed by user_id across all threads) as a system-prompt note so the
-        LLM can avoid repeating them verbatim. This is a nudge, not a hard filter —
-        legitimate re-asks ("tell me about that Python course again") still work.
-        """
+        """Tool-calling LLM step, nudged away from courses already recommended."""
         system = SYSTEM_PROMPT
         recalled = recalled_courses(self._store, state.get("user_id", ""))
         if recalled:
@@ -302,13 +239,7 @@ class CourseAdvisorAgent:
         return {"messages": [response]}
 
     def _condense_history(self, config: dict) -> None:
-        """Condense old messages in the checkpointed thread once they exceed a token budget.
-
-        Replaces the old blunt "keep last 20 messages" truncation: older messages are
-        summarized into a single SystemMessage via one LLM call (instead of silently
-        dropped), then removed from the checkpoint via RemoveMessage. Recent messages
-        (within the token budget) are left untouched.
-        """
+        """Summarize messages past MAX_HISTORY_TOKENS into one SystemMessage."""
         state = self.graph.get_state(config)
         messages = state.values.get("messages", []) if state.values else []
         if not messages:
@@ -346,12 +277,7 @@ class CourseAdvisorAgent:
         )
 
     def _pending_interrupt(self, config: dict):
-        """Return the interrupt payload if the thread is paused at one, else None.
-
-        A paused graph reports the interrupted node in `snapshot.next` and carries
-        the interrupt value on that task. Reading it from state (rather than the
-        invoke() return shape) keeps this robust across langgraph versions.
-        """
+        """Interrupt payload if the thread is paused at one, else None."""
         snap = self.graph.get_state(config)
         if not snap.next:
             return None
@@ -360,78 +286,8 @@ class CourseAdvisorAgent:
                 return task.interrupts[0].value
         return None
 
-    def chat(self, message: str, session_id: str = None) -> str:
-        """Send a message and get a response.
-
-        If the thread is currently paused at a clarify/confirm interrupt, this
-        message is treated as the resume answer (not a fresh turn). Otherwise it
-        starts a new turn through the router. When a turn pauses at an interrupt,
-        the returned string is the pending question; the next chat() call resumes.
-
-        Args:
-            message: User's message (or the answer to a pending question)
-            session_id: Optional session ID for multi-session support
-
-        Returns:
-            Agent's response text, or the pending clarify/confirm question
-        """
-        sid = session_id or self._session_id
-        config = {"configurable": {"thread_id": sid}}
-
-        try:
-            if self._pending_interrupt(config) is not None:
-                # Thread is paused — resume the interrupted node with this answer.
-                result = self.graph.invoke(Command(resume=message), config=config)
-            else:
-                self._condense_history(config)
-                # Inject profile context as a SystemMessage alongside the new message.
-                # The checkpointer, not a Python dict, is the source of truth for
-                # history — we only ever pass the newest message(s) in.
-                context = self._profile_mgr.get_context_string(self.user_id)
-                prefix = [SystemMessage(content=context)] if context else []
-                result = self.graph.invoke(
-                    {
-                        "messages": prefix + [HumanMessage(content=message)],
-                        "user_id": self.user_id,
-                        "known_skills": self._profile.get("known_skills", []),
-                        "goals": self._profile.get("goals", ""),
-                        "hours_per_week": self._profile.get("hours_per_week", 10.0) or 10.0,
-                    },
-                    config=config,
-                )
-
-            # Did this run pause at an interrupt? Surface the question as the reply.
-            pending = self._pending_interrupt(config)
-            if pending is not None:
-                return pending.get("question", "Could you clarify that?")
-
-            # Otherwise return the final AI response.
-            for msg in reversed(result.get("messages", [])):
-                if isinstance(msg, AIMessage) and msg.content:
-                    return msg.content
-            return "I'm not sure how to respond to that."
-
-        except Exception as e:
-            return f"I encountered an error: {str(e)}\nPlease try rephrasing your question."
-
     def stream_chat(self, message: str, session_id: str = None):
-        """Stream a response token-by-token instead of blocking for the full reply.
-
-        Same resume/interrupt semantics as chat(): if the thread is paused at a
-        clarify/confirm interrupt, `message` is treated as the resume answer.
-        Yields plain string chunks — either LLM tokens from the "agent" node as
-        they're generated, or (for an interrupt pause, or a confirm/clarify node
-        that built its reply directly without an LLM call) the whole reply as a
-        single chunk. Callers don't need to special-case interrupts: just print
-        every yielded chunk as it arrives.
-
-        Args:
-            message: User's message (or the answer to a pending question)
-            session_id: Optional session ID for multi-session support
-
-        Yields:
-            str: response chunks, in order, forming the full reply when joined
-        """
+        """Yield reply chunks. If the thread is paused at an interrupt, `message` is the answer."""
         sid = session_id or self._session_id
         config = {"configurable": {"thread_id": sid}}
 
@@ -480,7 +336,6 @@ class CourseAdvisorAgent:
         """Clear conversation history by deleting the checkpointed thread."""
         sid = session_id or self._session_id
         self._checkpointer.delete_thread(sid)
-        print("Conversation history cleared.")
 
     def get_history(self, session_id: str = None) -> List:
         """Get conversation history for a session from the checkpointer."""
@@ -517,10 +372,4 @@ class CourseAdvisorAgent:
 if __name__ == "__main__":
     agent = CourseAdvisorAgent()
 
-    # Quick test
-    print("=" * 60)
-    print("TESTING COURSE ADVISOR AGENT")
-    print("=" * 60)
-
-    response = agent.chat("What courses do you recommend for learning machine learning?")
-    print(f"\nAgent: {response}")
+    print("".join(agent.stream_chat("What courses do you recommend for learning machine learning?")))
