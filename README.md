@@ -111,7 +111,7 @@ Then open http://localhost:8501. The first run downloads Llama 3.1 (about 4.7 GB
 python src/recommender/evaluator.py
 ```
 
-This compares content-based search with collaborative filtering. The collaborative side uses 100 synthetic users, since there is no real user history. The live agent only uses content-based results.
+This compares content-based search with collaborative filtering. The collaborative side uses 100 synthetic users, since there is no user history. The live agent only uses content-based results.
 
 ## Known limits
 

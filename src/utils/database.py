@@ -160,7 +160,7 @@ class DatabaseManager:
         # Create tables if they don't exist
         Base.metadata.create_all(self.engine)
 
-        print(f"Database initialized at: {db_path}")
+        print(f"Database initialized at: {self.db_path}")
 
     def add_course(self, course_data: Dict) -> Course:
         """Add a single course to the database.
