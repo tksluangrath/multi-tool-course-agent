@@ -128,6 +128,16 @@ class UserInteraction(Base):
         return f"<UserInteraction(user={self.user_id}, course={self.course_id}, type='{self.interaction_type}')>"
 
 
+def _profile_dict(profile: UserProfile) -> dict:
+    return {
+        'user_id': profile.user_id,
+        'known_skills': json.loads(profile.known_skills or '[]'),
+        'goals': profile.goals or '',
+        'hours_per_week': profile.hours_per_week or 10.0,
+        'preferred_difficulty': profile.preferred_difficulty,
+    }
+
+
 class DatabaseManager:
     """Manages database connections and operations."""
 
@@ -161,41 +171,6 @@ class DatabaseManager:
         Base.metadata.create_all(self.engine)
 
         print(f"Database initialized at: {self.db_path}")
-
-    def add_course(self, course_data: Dict) -> Course:
-        """Add a single course to the database.
-
-        Args:
-            course_data: Dictionary with course information
-
-        Returns:
-            Created Course object
-        """
-        session = self.Session()
-        try:
-            # Check if course already exists (by name and university)
-            existing = session.query(Course).filter_by(
-                course_name=course_data['course_name'],
-                university=course_data.get('university')
-            ).first()
-
-            if existing:
-                print(f"Course already exists: {course_data['course_name']}")
-                return existing
-
-            # Create new course
-            course = Course(**course_data)
-            session.add(course)
-            session.commit()
-            session.refresh(course)
-
-            return course
-
-        except Exception as e:
-            session.rollback()
-            raise e
-        finally:
-            session.close()
 
     def add_courses_batch(self, courses_data: List[Dict]) -> int:
         """Add multiple courses in a batch.
@@ -328,14 +303,6 @@ class DatabaseManager:
     # User profile methods
     # ------------------------------------------------------------------
 
-    def get_profile(self, user_id: str) -> Optional[UserProfile]:
-        """Get a user profile by user_id, or None if not found."""
-        session = self.Session()
-        try:
-            return session.query(UserProfile).filter(UserProfile.user_id == user_id).first()
-        finally:
-            session.close()
-
     def get_or_create_profile(self, user_id: str) -> dict:
         """Load an existing profile or create a blank one. Returns dict with deserialized fields."""
         session = self.Session()
@@ -345,13 +312,7 @@ class DatabaseManager:
                 profile = UserProfile(user_id=user_id)
                 session.add(profile)
                 session.commit()
-            return {
-                'user_id': profile.user_id,
-                'known_skills': json.loads(profile.known_skills or '[]'),
-                'goals': profile.goals or '',
-                'hours_per_week': profile.hours_per_week or 10.0,
-                'preferred_difficulty': profile.preferred_difficulty,
-            }
+            return _profile_dict(profile)
         finally:
             session.close()
 
@@ -374,13 +335,7 @@ class DatabaseManager:
                     setattr(profile, key, value)
 
             session.commit()
-            return {
-                'user_id': profile.user_id,
-                'known_skills': json.loads(profile.known_skills or '[]'),
-                'goals': profile.goals or '',
-                'hours_per_week': profile.hours_per_week or 10.0,
-                'preferred_difficulty': profile.preferred_difficulty,
-            }
+            return _profile_dict(profile)
         except Exception as e:
             session.rollback()
             raise e

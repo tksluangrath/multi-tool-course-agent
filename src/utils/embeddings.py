@@ -47,36 +47,6 @@ class EmbeddingManager:
 
         print(f"ChromaDB initialized. Current collection size: {self.collection.count()}")
 
-    def create_embedding(self, text: str) -> np.ndarray:
-        """Create embedding for a single text.
-
-        Args:
-            text: Input text
-
-        Returns:
-            Embedding vector
-        """
-        embedding = self.model.encode(text, convert_to_numpy=True)
-        return embedding
-
-    def create_embeddings_batch(self, texts: List[str], batch_size: int = 32) -> np.ndarray:
-        """Create embeddings for multiple texts.
-
-        Args:
-            texts: List of input texts
-            batch_size: Batch size for encoding
-
-        Returns:
-            Array of embeddings
-        """
-        embeddings = self.model.encode(
-            texts,
-            batch_size=batch_size,
-            show_progress_bar=True,
-            convert_to_numpy=True
-        )
-        return embeddings
-
     def add_courses(self, courses_df: pd.DataFrame, text_column: str = "course_description"):
         """Add courses to the vector database.
 
@@ -115,7 +85,7 @@ class EmbeddingManager:
 
         # Create embeddings
         print("Creating embeddings...")
-        embeddings = self.create_embeddings_batch(texts)
+        embeddings = self.model.encode(texts, batch_size=32, show_progress_bar=True, convert_to_numpy=True)
 
         # Add to ChromaDB
         print("Storing in ChromaDB...")
@@ -148,7 +118,7 @@ class EmbeddingManager:
             DataFrame with search results
         """
         # Create query embedding
-        query_embedding = self.create_embedding(query)
+        query_embedding = self.model.encode(query, convert_to_numpy=True)
 
         # Build where filter
         where_filter = {}

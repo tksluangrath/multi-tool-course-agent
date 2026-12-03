@@ -70,7 +70,7 @@ RECOMMENDED_NS = "recommended_courses"
 
 def remember_courses(store, state, names):
     """Save recommended course names for this user. Keyed by name, so repeats dedupe."""
-    user_id = (state or {}).get("user_id", "") if state else ""
+    user_id = (state or {}).get("user_id", "")
     if store is None or not user_id or not names:
         return
     ns = (user_id, RECOMMENDED_NS)

@@ -4,10 +4,7 @@ Shared LangGraph state schema for the course advisor agent.
 
 from __future__ import annotations
 
-from typing import Annotated
-
 from langchain.agents import AgentState
-from langgraph.graph.message import add_messages
 
 
 class CourseAdvisorState(AgentState):
@@ -18,9 +15,6 @@ class CourseAdvisorState(AgentState):
     keeping profile data scoped to a single thread instead of a shared
     module-level global.
     """
-
-    # Redeclared for clarity/documentation; behavior inherited from AgentState.
-    messages: Annotated[list, add_messages]
 
     user_id: str
     known_skills: list[str]

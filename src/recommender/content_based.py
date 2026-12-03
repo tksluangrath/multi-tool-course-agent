@@ -17,8 +17,6 @@ from embeddings import EmbeddingManager
 class ContentBasedRecommender:
     """Content-based course recommendation engine."""
 
-    DIFFICULTY_ORDER = {'Beginner': 0, 'Intermediate': 1, 'Advanced': 2, 'Mixed': 1}
-
     def __init__(self, db: DatabaseManager = None, em: EmbeddingManager = None):
         """Initialize recommender with database and embedding managers."""
         self.db = db or DatabaseManager()
